@@ -1,0 +1,85 @@
+name: Build Prometheus for Windows Server 2012 R2
+
+# Builds Prometheus 3.16.0 for windows/amd64 with a Go toolchain that still
+# supports Windows 7 / Server 2012 R2 (upstream Go 1.21+ dropped those targets).
+# Prometheus embeds its web UI, so the UI assets are built first and compressed
+# into web/ui/embed.go; only prometheus.exe is produced (promtool is not needed).
+
+on:
+  push:
+    branches: [art/win2012]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PROMETHEUS_VERSION: "3.16.0"
+  LEGACY_GO_VERSION: "1.27.4-1"
+  GOTOOLCHAIN: local
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: web/ui/.nvmrc
+          package-manager-cache: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: "<13.0.0"
+
+      - name: Build and embed web UI assets
+        run: |
+          set -euo pipefail
+          make assets assets-compress
+          test -f web/ui/embed.go
+          ls -lh web/ui/embed.go
+          find web/ui/static -type f | wc -l
+
+      - name: Set up go-legacy-win7 toolchain
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/go-legacy.tar.gz \
+            "https://github.com/thongtech/go-legacy-win7/releases/download/v${LEGACY_GO_VERSION}/go-legacy-win7-${LEGACY_GO_VERSION}.linux_amd64.tar.gz"
+          mkdir -p "$RUNNER_TEMP/go-legacy"
+          tar -xzf /tmp/go-legacy.tar.gz -C "$RUNNER_TEMP/go-legacy"
+          GOROOT="$RUNNER_TEMP/go-legacy/go-legacy-win7"
+          echo "GOROOT=$GOROOT" >> "$GITHUB_ENV"
+          echo "$GOROOT/bin" >> "$GITHUB_PATH"
+          "$GOROOT/bin/go" version
+
+      - name: Build prometheus.exe (windows/amd64, embedded UI)
+        run: |
+          set -euo pipefail
+          REVISION="$(git rev-parse --short HEAD)"
+          BUILD_DATE="$(date -u +%Y%m%d-%H:%M:%S)"
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build \
+            -tags "netgo builtinassets" \
+            -trimpath \
+            -ldflags "-X github.com/prometheus/common/version.Version=${PROMETHEUS_VERSION} -X github.com/prometheus/common/version.Revision=${REVISION} -X github.com/prometheus/common/version.Branch=HEAD -X github.com/prometheus/common/version.BuildUser=ci@github-actions -X github.com/prometheus/common/version.BuildDate=${BUILD_DATE}" \
+            -o prometheus.exe ./cmd/prometheus
+          ls -lh prometheus.exe
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          name="prometheus-${PROMETHEUS_VERSION}-win2012-amd64"
+          mkdir -p "dist/$name"
+          cp prometheus.exe LICENSE NOTICE "dist/$name/"
+          cd dist
+          zip -qr "$name.zip" "$name"
+          ls -lh "$name.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prometheus-${{ env.PROMETHEUS_VERSION }}-win2012-amd64
+          path: dist/prometheus-${{ env.PROMETHEUS_VERSION }}-win2012-amd64.zip
+          if-no-files-found: error
